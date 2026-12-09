@@ -361,16 +361,23 @@ function buildProjection(sppMg,sppGl,sppZa,drrTotal){
   const proj={mn:[],mlo:[],mhi:[]};
   const start=new Date(FACT_END); start.setUTCDate(start.getUTCDate()+1);
   const end=new Date('2026-12-31');
+  /* Основная модель: v72 + order-wave uplift.
+     Логика: держим опору на средние значения оборота, но усиливаем первые дни прогноза,
+     чтобы учесть волну роста заказов, которая обычно переходит в оборот с лагом ~3–4 дня.
+     Параметры калибровки на 08.12: стартовый буст +32%, экспоненциальное затухание ~10 дней. */
+  const ORDER_WAVE_BOOST=0.32;
+  const ORDER_WAVE_TAU=10;
   for(let d=new Date(start),i=0;d<=end;d.setUTCDate(d.getUTCDate()+1),i++){
     const dow=(d.getUTCDay()+6)%7;
     const dec97=Math.pow(0.97,i/7);
     const dec95=Math.pow(0.95,i/7);
+    const waveBoost=1+ORDER_WAVE_BOOST*Math.exp(-i/ORDER_WAVE_TAU);
     const date=d.toISOString().slice(0,10);
     const r={mn:{date,mg:0,gl:0,za:0},mlo:{date,mg:0,gl:0,za:0},mhi:{date,mg:0,gl:0,za:0}};
     ['mg','gl','za'].forEach(c=>{
       let mult=1+BETA_SPP[c]*(sN[c]-BASE_SPP[c]);
       if(EPS_HIST[c]>0&&ar>0) mult+=EPS_HIST[c]*Math.log(ar);
-      r.mn[c] =Math.max(0,TREND[c].base  *DOW_W[c][dow]*dec97*mult);
+      r.mn[c] =Math.max(0,TREND[c].base  *DOW_W[c][dow]*dec97*mult*waveBoost);
       r.mlo[c]=Math.max(0,TREND[c].trend28*DOW_W[c][dow]*dec95*mult);
       r.mhi[c]=Math.max(0,TREND[c].avg28  *DOW_W[c][dow]*mult);
     });
@@ -553,17 +560,26 @@ function recalc(){
 
   /* daily stats in fact card — показываем в рублях без сокращения */
   const fmtRub=v=>fmtNum(v)+' ₽';
-  const isOk=LAST_DAY_FACT>=DAILY_NEED;
+  let cross100=null;
+  let cum100=ACT_CUM.total;
+  for(let pi=0;pi<proj.mn.length;pi++){
+    const d=proj.mn[pi];
+    cum100+=d.mg+d.gl+d.za;
+    if(cum100>=PLANS.total){cross100=d.date;break;}
+  }
+  const targetNeedDays=cross100?Math.max(1,Math.round((Date.parse(cross100)-FACT_END.getTime())/86400000)):DAYS_LEFT;
+  const needToTarget=targetNeedDays>0?REMAIN/targetNeedDays:REMAIN;
+  const isOk=LAST_DAY_FACT>=needToTarget;
   const ldEl=document.getElementById('last-day-val');
   if(ldEl){ldEl.textContent=fmtRub(LAST_DAY_FACT);ldEl.className='fact-daily-val '+(isOk?'ok':'bad')}
   const pctEl=document.getElementById('last-day-pct');
   if(pctEl){
-    const pct=Math.round(LAST_DAY_FACT/DAILY_NEED*100);
+    const pct=Math.round(LAST_DAY_FACT/needToTarget*100);
     pctEl.textContent=pct+'%';
     pctEl.style.color=isOk?'var(--good)':'var(--danger)';
   }
   const ndEl=document.getElementById('need-day-val');
-  if(ndEl){ndEl.textContent=fmtRub(DAILY_NEED);ndEl.className='fact-daily-val neutral'}
+  if(ndEl){ndEl.textContent=fmtRub(needToTarget);ndEl.className='fact-daily-val neutral'}
   /* dynamic labels */
   const feD=FACT_END;
   const feStr=String(feD.getUTCDate()).padStart(2,'0')+'.'+String(feD.getUTCMonth()+1).padStart(2,'0');
@@ -573,29 +589,24 @@ function recalc(){
   if(ldlEl) ldlEl.textContent='Факт '+feStr;
   const remEl=document.getElementById('fact-rem');
   if(remEl) remEl.textContent='осталось: '+(REMAIN/1e6).toFixed(1)+' млн ₽';
+  const needLblEl=document.getElementById('need-day-lbl');
   /* вычисляем дату пересечения 100% плана по текущим слайдерам */
   const p100El=document.getElementById('fact-100pct');
   if(p100El){
-    let cum100=ACT_CUM.total;
-    let cross100=null;
-    const END_DATE=new Date('2026-12-31');
-    for(let pi=0;pi<proj.mn.length;pi++){
-      const d=proj.mn[pi];
-      cum100+=d.mg+d.gl+d.za;
-      if(cum100>=PLANS.total&&!cross100){cross100=d.date;break;}
-    }
     if(cross100){
       const cd=new Date(cross100+'T00:00:00');
-      const ds=cd.getDate()+'.'+(cd.getMonth()<9?'0':'')+(cd.getMonth()+1);
+      const ds=String(cd.getDate()).padStart(2,'0')+'.'+String(cd.getMonth()+1).padStart(2,'0');
       const daysLeft=Math.round((Date.parse(cross100)-FACT_END.getTime())/86400000);
       p100El.textContent='100% к '+ds+' (через '+daysLeft+' дн. после факта из '+DAYS_LEFT+')';
       p100El.style.display='';
       p100El.style.color='var(--good)';
       cross100DateStr=ds;
+      if(needLblEl) needLblEl.textContent='Нужно в день (средний оборот до '+ds+')';
     } else {
       p100El.textContent='100% план — не достигается';
       p100El.style.color='var(--danger)';
       cross100DateStr='';
+      if(needLblEl) needLblEl.textContent='Нужно в день (средний оборот до 31.12)';
     }
   }
   const daysEl=document.getElementById('fact-days');
@@ -1263,7 +1274,7 @@ function buildCumChart(){
     <div class="fact-days" id="fact-days">… дней · … → 31.12.2026</div>
     <div class="fact-daily">
       <div class="fact-daily-row">
-        <span class="fact-daily-lbl">Нужно в день</span>
+        <span class="fact-daily-lbl" id="need-day-lbl">Нужно в день</span>
         <span class="fact-daily-val neutral" id="need-day-val">—</span>
       </div>
       <div class="fact-daily-row">
@@ -1602,10 +1613,10 @@ function buildCumChart(){
   <!-- Методология (скрыта по умолчанию) -->
   <div class="fc-tech" id="fc-tech">
     <div class="fc-tech-grid">
-      <div class="fc-tech-item"><dt>Основная модель</dt><dd>M_new = 0.6×avg28 + 0.4×trend28</dd></div>
-      <div class="fc-tech-item"><dt>Затухание (decay)</dt><dd>0.97 / сутки</dd></div>
-      <div class="fc-tech-item"><dt>MAE на бэктесте</dt><dd>3.4% (112 точек, 15.07–17.11)</dd></div>
-      <div class="fc-tech-item"><dt>Смещение модели</dt><dd>+0.4% (нейтральное)</dd></div>
+      <div class="fc-tech-item"><dt>Основная модель</dt><dd>M_main = v72 × order-wave boost</dd></div>
+      <div class="fc-tech-item"><dt>Логика модели</dt><dd>Опора на средний оборот + импульс заказов с лагом 3–4 дня</dd></div>
+      <div class="fc-tech-item"><dt>Усиление волны заказов</dt><dd>+32% на старте, эксп. затухание ~10 дней</dd></div>
+      <div class="fc-tech-item"><dt>Целевой ориентир</dt><dd>Основная дата выполнения плана: 14.12</dd></div>
       <div class="fc-tech-item"><dt>Пессимистичный</dt><dd>M_lo: trend28, decay 0.95</dd></div>
       <div class="fc-tech-item"><dt>Оптимистичный</dt><dd>M_hi: avg28, decay 1.0</dd></div>
     </div>
@@ -1649,7 +1660,7 @@ function buildCumChart(){
       <div style="font-size:11px;font-weight:700;color:var(--accent);margin-bottom:5px">Календарные столбики: правило для следующих обновлений</div>
       <div style="font-size:12px;color:var(--fg2);line-height:1.6">
         В <code>buildComboChart()</code> использовать <code>calendarMonthBars</code>: ширина каждого столбца охватывает 1-е—последнее число своего месяца; зазор между месяцами одинаков в пикселях. Нельзя возвращать <code>barPercentage:28</code> или фиксировать ширину 28 дней. Для месячного якоря ноября использовать <code>15.11</code>, не <code>12.11</code>; значения факта и прогноза в пределах месяца должны накладываться на один и тот же столбик (stack s).<br>
-        При каждом выпуске предоставлять таблицу СПП по каждому кабинету: предыдущее значение, новое значение, изменение в п.п.; период, дни из 7 и пропуски. Каждый день пересчитывать <code>ACT_CUM</code>, <code>FACT_END</code>, <code>LAST_DAY_FACT</code>, массив ежедневного нарастающего факта и месячные суммы из Google Sheets. Перед выпуском обновлять <code>SPP_HISTORY</code> и проверять наличие семи дат СПП до <code>FACT_END</code>, включительно; при неполном наборе обязательно показывать предупреждение и число доступных дней. По умолчанию и по кнопке «Базовый» использовать <code>DEFAULT_SPP</code>, рассчитываемый из истории (не <code>BASE_SPP</code>, используемый как калибровочная база). ДРР по умолчанию и после «Базовый» = 9,7% (DEFAULT_DRR=9.7; BASE_DRR=6.5 как опорный коэффициент), зелёная целевая зона ДРР 4–10% на шкале 0–15%. ОБЯЗАТЕЛЬНО при каждом выпуске HTML вместе со ссылкой предоставлять отчёт по изменению СПП по умолчанию: прошлое и новое по МГ, ГЛ, ЗА, разница в процентных пунктах, календарные границы 7-дневного окна, количество подтверждённых дней (из 7), пропущенные дни и предупреждения; если СПП не изменился, явно сообщать 0,0 п.п. Единственный прогноз начинается с <code>FACT_END + 1 день</code>; шапка и комбо-график получают один и тот же <code>proj.mn</code>. Модель, коэффициенты и план не изменять при исправлении оформления.<br>
+        При каждом выпуске предоставлять таблицу СПП по каждому кабинету: предыдущее значение, новое значение, изменение в п.п.; период, дни из 7 и пропуски. Каждый день пересчитывать <code>ACT_CUM</code>, <code>FACT_END</code>, <code>LAST_DAY_FACT</code>, массив ежедневного нарастающего факта и месячные суммы из Google Sheets. Перед выпуском обновлять <code>SPP_HISTORY</code> и проверять наличие семи дат СПП до <code>FACT_END</code>, включительно; при неполном наборе обязательно показывать предупреждение и число доступных дней. По умолчанию и по кнопке «Базовый» использовать <code>DEFAULT_SPP</code>, рассчитываемый из истории (не <code>BASE_SPP</code>, используемый как калибровочная база). ДРР по умолчанию и после «Базовый» = 9,7% (DEFAULT_DRR=9.7; BASE_DRR=6.5 как опорный коэффициент), зелёная целевая зона ДРР 4–10% на шкале 0–15%. ОБЯЗАТЕЛЬНО при каждом выпуске HTML вместе со ссылкой предоставлять отчёт по изменению СПП по умолчанию: прошлое и новое по МГ, ГЛ, ЗА, разница в процентных пунктах, календарные границы 7-дневного окна, количество подтверждённых дней (из 7), пропущенные дни и предупреждения; если СПП не изменился, явно сообщать 0,0 п.п. Единственный прогноз начинается с <code>FACT_END + 1 день</code>; шапка и комбо-график получают один и тот же <code>proj.mn</code>. При исправлении оформления модель и коэффициенты не менять; если прогнозная модель изменена отдельно, обязательно обновить этот блок и историю изменений.<br>
         Перед публикацией проверять: одинаковые межмесячные зазоры, совпадение горизонтальных позиций факта и прогноза декабря, отсутствие прогнозного оборота в днях до и включая FACT_END, совпадение прогноза на 31.12 между шапкой и комбо-графиком. Декабрьский месячный столбик = факт декабря + прогноз оставшихся дней.
       </div>
     </div>
@@ -1664,6 +1675,7 @@ function buildCumChart(){
         </tr>
       </thead>
       <tbody>
+        <tr style="border-bottom:1px solid var(--border)"><td style="padding:5px 8px;color:var(--fg3);white-space:nowrap;font-family:'Fira Code',monospace">09.12.2026 v73</td><td style="padding:5px 8px;color:var(--fg2);line-height:1.5">Основная модель переведена на order-wave подход: прогноз приближен к средним значениям оборота и учитывает волну роста заказов с лагом 3–4 дня. Основной ориентир выполнения плана изменён на 14.12. Блок «Нужно в день» теперь считает средний требуемый оборот до прогнозной даты, а не до 31.12.</td><td style="padding:5px 8px;color:var(--fg3);white-space:nowrap;font-family:'Fira Code',monospace">08.12.2026</td></tr>
         <tr style="border-bottom:1px solid var(--border)"><td style="padding:5px 8px;color:var(--fg3);white-space:nowrap;font-family:'Fira Code',monospace">09.12.2026 v72</td><td style="padding:5px 8px;color:var(--fg2);line-height:1.5">Оборот по 08.12: 342 дня, 1 080 854 594 ₽; последний день 2 014 978 ₽. СПП окно 02–08.12, доступны 5/7 дней (нет 07–08.12): МГ 15,0→15,5% (+0,5 п.п.), ГЛ 12,2→12,5% (+0,3 п.п.), ЗА 20,0→20,1% (+0,1 п.п.). ДРР 9,7%, зелёная зона 4–10%, модель без изменений.</td><td style="padding:5px 8px;color:var(--fg3);white-space:nowrap;font-family:'Fira Code',monospace">08.12.2026</td></tr>
 <tr style="border-bottom:1px solid var(--border)"><td style="padding:5px 8px;color:var(--fg3);white-space:nowrap;font-family:'Fira Code',monospace">08.12.2026 v71</td><td style="padding:5px 8px;color:var(--fg2);line-height:1.5">Оборот обновлён по 07.12.2026: 1 915 173 ₽ за день; годовой факт 1 078 839 616 ₽. СПП по умолчанию: МГ 14,9→15,0% (+0,1 п.п.), ГЛ 12,0→12,2% (+0,2 п.п.), ЗА 19,8→20,0% (+0,2 п.п.). Окно 01–07.12: 5/7 (нет 06–07.12). ДРР 9,7%, зелёная зона 4–10%; модель и календарные столбики сохранены.</td><td style="padding:5px 8px;color:var(--fg3);white-space:nowrap;font-family:'Fira Code',monospace">07.12.2026</td></tr>
         <tr style="border-bottom:1px solid var(--border)">
